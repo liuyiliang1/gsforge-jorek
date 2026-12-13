@@ -58,8 +58,17 @@ Hence in steady state (for ``use_zkperp_times_density = .false.``)::
 
 If ``use_zkperp_times_density = .true.`` in JOREK (the default from 2026-12 on),
 JOREK evaluates ``ZK_prof = get_zkperp(psi_N) * max(rho, zkperp_density_floor)``,
-so the table written to ``zkperp.dat`` is ``ZK_prof / max(rho, floor)`` and the
-effective chi_SI(psi) = ZK_file(psi) * rho(psi) * gamma0 / (gamma - 1).
+so the table written to ``zkperp.dat`` is ``ZK_prof / max(rho, floor)``.
+Because the temperature equation carries rho on the time derivative
+(``amat(var_T,var_T)`` holds ``r0_corr``, ``mod_elt_matrix_fft.f90:4202``) while
+the conduction term does not, the two factors cancel wherever
+``rho > floor``, and the effective
+
+    chi_SI(psi) = ZK_file(psi) * gamma0 / (gamma - 1)
+
+is **independent of rho**.  Below the floor the effective chi is
+``ZK_file * floor / rho``, i.e. it is suppressed only in the very edge where
+``rho < zkperp_density_floor`` (never in the SOL, where rho ~ 0.01-0.1).
 
 Two units are always written (2026-12-10 user requirement) -- the inversion
 gives ONE physical profile, and it is delivered twice:
@@ -547,6 +556,19 @@ def invert(g, xn, rho, T, power_W, norm, args, geo=None):
     P_ext_code = norm.power_code(power_W)
     N_tot_code = norm.particles_code(args.part_total)
 
+    # The particle source may be stated the way JOREK states it: the namelist
+    # peak amplitude ``particlesource`` with ``particlesource_psin`` /
+    # ``particlesource_sig``.  JOREK's amplitude is the *peak* of the tanh
+    # shape, so the volume integral has to be backed out through p_base_amp.
+    part_nl_amp = getattr(args, "part_namelist_amp", None)
+    if part_nl_amp is not None:
+        if p_base_amp <= 0.0:
+            raise ValueError("--part-namelist-amp needs a non-zero source shape")
+        # ``p_base_amp`` is 1/int(shape)dV (see composite_dep_shape), so this is
+        # amplitude x volume-integral -- the quantity ``part0`` turns into
+        # particles/s.  JOREK adds ``particlesource`` point-wise to d(rho)/dt.
+        N_tot_code = float(part_nl_amp) / p_base_amp
+
     # Optional Ohmic heating (JOREK model600: +(gamma-1)*eta*(zj/R)^2)
     eta_ohm = float(getattr(args, "eta_ohmic", 0.0) or 0.0)
     eta_t_dep = bool(getattr(args, "eta_t_dep", True))
@@ -674,6 +696,21 @@ def extend_to(xg, y, xn_out):
     return np.interp(xn_out, xg, y, left=y[0], right=y[-1])
 
 
+def _sol_blend(xn_out, y, y_sol, x0, x1):
+    """C1 ramp from the inverted value at ``x0`` to the SOL plateau ``y_sol``.
+
+    A hard ``np.interp(..., right=y_edge)`` hold is what made the 2026-12-12
+    table flat from psi_N=0.93 outward: the 1-D perpendicular balance has no
+    information there (parallel conduction + the edge ionisation source take
+    over), so the SOL value has to be stated, not inherited.
+    """
+    if x1 <= x0:
+        raise ValueError("--sol-xn-end must be > --sol-xn-start")
+    t = np.clip((np.asarray(xn_out, dtype=float) - x0) / (x1 - x0), 0.0, 1.0)
+    w = 0.5 * (1.0 - np.cos(np.pi * t))          # 0 -> 1, zero slope at both ends
+    return y * (1.0 - w) + float(y_sol) * w
+
+
 def build_output(tab, args, norm):
     """Profile files + tables on a clean psi_N grid."""
     xg = tab["xg"]
@@ -686,6 +723,29 @@ def build_output(tab, args, norm):
     d_edge = tab["D"][i1]
     zk = np.interp(xn_out, xg, tab["ZK"], left=tab["ZK"][0], right=zk_edge)
     dd = np.interp(xn_out, xg, tab["D"], left=tab["D"][0], right=d_edge)
+
+    # ---- SOL: state it, do not inherit it -------------------------------
+    sol_x0 = getattr(args, "sol_xn_start", None)
+    sol_x0 = float(args.xn_valid_max) if sol_x0 is None else float(sol_x0)
+    sol_x1 = float(getattr(args, "sol_xn_end", 1.05))
+    chi_per_code = norm.gamma0 / (norm.gamma - 1.0)
+    sol_chi = float(getattr(args, "sol_chi", 0.0) or 0.0)
+    sol_d = float(getattr(args, "sol_d", 0.0) or 0.0)
+    d_from_zk = float(getattr(args, "d_from_zk", 0.0) or 0.0)
+    zk_inv = zk.copy()
+    if sol_chi > 0.0:
+        zk = _sol_blend(xn_out, zk, sol_chi / chi_per_code, sol_x0, sol_x1)
+    if d_from_zk > 0.0:
+        # Build D from the final chi: the particle balance is ill-posed when the
+        # core source is weak, and 1/|dn/dpsi| then spikes.  Deriving D from the
+        # (already smooth) chi keeps the barrier at the same place by construction.
+        #
+        # NOTE the (gamma-1): the ratio is defined in SI (D_SI = ratio * chi_SI),
+        # and chi_SI/ZK_code = gamma0/((gamma-1)*t0) while D_SI/D_code = gamma0/t0,
+        # so in code units D_code = ratio * ZK_code / (gamma-1).
+        dd = d_from_zk * zk / (norm.gamma - 1.0)
+    if sol_d > 0.0:
+        dd = _sol_blend(xn_out, dd, sol_d / norm.gamma0, sol_x0, sol_x1)
     rho_out = np.interp(xn_out, xg, tab["rho_g"],
                         left=tab["rho_g"][0], right=tab["rho_g"][-1])
 
@@ -762,6 +822,15 @@ def build_output(tab, args, norm):
             "zkperp_density_floor": rho_floor,
             "ZK_perp_file": "zkperp.dat",
             "D_perp_file": "dperp.dat",
+        },
+        "sol": {
+            "xn_start": sol_x0,
+            "xn_end": sol_x1,
+            "chi_SI_m2_s": sol_chi,
+            "D_SI_m2_s": sol_d,
+            "d_from_zk_ratio": d_from_zk,
+            "note": "plateau is stated explicitly; the 1-D perpendicular "
+                    "balance has no information past xn_valid_max",
         },
         "files": {"zkperp.dat": p_zk, "dperp.dat": p_d,
                   "zkperp_SI.dat": p_zk_si, "dperp_SI.dat": p_d_si},
@@ -876,6 +945,11 @@ def main(argv=None):
                     choices=["tanh", "gauss", "edge", "flat"])
     ap.add_argument("--part-psin", type=float, default=0.9)
     ap.add_argument("--part-sig", type=float, default=0.1)
+    ap.add_argument("--part-namelist-amp", type=float, default=None,
+                    help="state the source the way JOREK does: the namelist peak "
+                         "amplitude 'particlesource' (with --part-psin/--part-sig). "
+                         "Overrides --part-total; the volume integral is backed out "
+                         "from the shape's peak factor")
     ap.add_argument("--part-gauss-frac", type=float, default=0.0)
     ap.add_argument("--part-gauss-psin", type=float, default=0.0)
     ap.add_argument("--part-gauss-sig", type=float, default=0.2)
@@ -909,9 +983,24 @@ def main(argv=None):
     ap.add_argument("--mask-frac", type=float, default=0.02,
                     help="mask points whose outward gradient is below this fraction "
                          "of its maximum (inversion is Q/0 or uphill there)")
-    ap.add_argument("--xn-valid-max", type=float, default=0.92,
-                    help="last psi_N where the perpendicular balance is meaningful; "
-                         "beyond it the value is held")
+    ap.add_argument("--xn-valid-max", type=float, default=0.985,
+                    help="last psi_N where the perpendicular balance is meaningful "
+                         "(default 0.985: keeps the whole pedestal; 0.92 cut the "
+                         "barrier off and was the reason the old table had none)")
+    ap.add_argument("--sol-chi", type=float, default=0.0,
+                    help="SOL plateau chi_perp [m^2/s]; <=0 keeps the old "
+                         "hold-last-value behaviour. Blended in over "
+                         "[--sol-xn-start, --sol-xn-end]")
+    ap.add_argument("--sol-d", type=float, default=0.0,
+                    help="SOL plateau D_perp [m^2/s]; <=0 disables the blend")
+    ap.add_argument("--sol-xn-start", type=float, default=None,
+                    help="psi_N where the SOL ramp starts (default = --xn-valid-max)")
+    ap.add_argument("--sol-xn-end", type=float, default=1.05,
+                    help="psi_N where the SOL plateau is reached (default 1.05)")
+    ap.add_argument("--d-from-zk", type=float, default=0.0,
+                    help="build D_perp = ratio * ZK_perp instead of inverting the "
+                         "particle balance (needed when there is no core particle "
+                         "source: 1/|dn/dpsi| then produces a spurious spike)")
     ap.add_argument("--smooth", dest="smooth", action="store_true", default=True,
                     help="smooth the resolved window before writing (default)")
     ap.add_argument("--no-smooth", dest="smooth", action="store_false",
