@@ -405,9 +405,15 @@ log-slope stays continuous where the tail meets the floor — a hard floor there
 kink this exists to remove). The function asserts the result is finite, positive and monotone
 past the junction; rung 11 pins all of it.
 
-What it does **not** fix: the pedestal *shape* inside `psi_N < 1`. A profile falling from 3.4 keV
-at `psi_N = 0.95` to 63 eV at `psi_N = 1.00` collapses 55× in 3.4 cm, which no H-mode pedestal
-does; the tail is the outer half of that problem. Fix the target before blaming the inversion.
+What it does **not** fix: the pedestal *ratio* inside `psi_N < 1`, because that ratio is not a fault.
+A temperature pedestal collapsing 55× from 3.4 keV at `psi_N = 0.95` to 63 eV at `psi_N = 1.00`
+is ordinary: `T_sep` is pinned by parallel conduction (the model above puts it at 60-240 eV and
+depends on `q_par` only as `~q^{2/7}`), while `T_ped` grows with heating, so 10-50× is the
+normal high-power regime. (The 2-5× figure people quote belongs to the **density** pedestal.)
+What *is* artificial is the segment after it: the old target held the `1e-4` code floor from
+`psi_N ~ 1.0125` outward, so `kappa_par ~ T^{5/2}` fell another `24^{2.5} = 2.8e3` inside two
+grid cells on top of the physical pedestal drop. The tail replaces that segment; it does not
+and should not flatten the pedestal.
 
 ---
 
