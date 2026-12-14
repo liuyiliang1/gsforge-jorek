@@ -16,6 +16,9 @@ failure tells you which link broke instead of "the answer is wrong".
             is strictly decreasing and C1 at psi_N = 1
     rung 10 the Sauter bootstrap coefficients match JOREK's own Fortran
             (tests/data/bootstrap_coef_ref.txt is the compiled-Fortran oracle)
+    rung 11 the two-point model conserves pressure and carries the sheath flux
+            it was asked for; the SOL tail leaves the core untouched and joins
+            the base profile without a slope kink
 
 Usage:
     python tests/run_all.py [--reference <g-file>] [--quick]
@@ -43,6 +46,7 @@ RUNGS = [
     ("8  X-point stability",  "rung8_xpoint_stability.py", True),
     ("9  surface + SOL",      "rung9_surface_sol.py",      True),
     ("10 bootstrap coeffs",   "rung10_bootstrap.py",      False),
+    ("11 two-point + SOL",    "rung11_two_point_sol_tail.py", False),
 ]
 
 

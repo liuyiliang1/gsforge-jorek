@@ -34,8 +34,9 @@ Written by the repository owner together with two AI assistants — **Google Gem
 | [Plasma current and FF'](#plasma-current-and-ff) | why `k` is not `Ip_target/Ip` |
 | [Boundary geometry](#boundary-geometry-x-point-and-psi-at-the-axis) | X-point drift, `--edge-snap`, `--pin-axis-psi` |
 | [Inverse transport](#inverse-transport-which-zk_perp--d_perp-keep-a-profile-steady) | the second mode |
-| [Command-line reference](#command-line-reference) | both entry points |
-| [Tests](#tests-the-ten-rung-ladder) | the rung ladder and its measured output |
+| [The SOL tail](#the-sol-tail-what-should-t-be-at-the-separatrix) | the separatrix temperature, and why the profile must not be a cliff |
+| [Command-line reference](#command-line-reference) | the three entry points |
+| [Tests](#tests-the-eleven-rung-ladder) | the rung ladder and its measured output |
 | [Limitations](#limitations-and-known-issues) | read this before trusting a number |
 | [Contributing](#contributing) · [Citation](#citation) · [License](#license) | |
 
@@ -359,6 +360,57 @@ The round trip is tested: forward-solve a constant `ZK`, invert it back, recover
 
 ---
 
+## The SOL tail: what should `T` be at the separatrix?
+
+The inverse solver is only as good as the profile it is handed. A target profile that holds
+`T = 1e-4` (code units, ~2.6 eV at `central_density = 0.96067`) from `psi_N ~ 1.01` outward is
+a **cliff, not a gradient**: no 20 MW SOL crosses a 2.6 eV boundary layer, and the inversion
+answers the cliff with the only coefficients it can — a 100 m²/s plateau and a value five times
+lower just inside it, a 293× jump inside 1–2 cm. That is an ill-posed target, not a transport
+coefficient.
+
+`gsforge.two_point` supplies the missing number and writes it in:
+
+```bash
+# 1. what the separatrix temperature should be (coupled conduction + pressure + sheath)
+python -m gsforge.two_point --q 50,100,200,400 --L 15 --gas h
+
+# 2. replace the SOL segment of jorek_temperature with a decay tail at that value
+python -m gsforge.two_point --profile jorek_temperature --tsep 63 \
+  --lambda-cm 1.5 --amin 0.6801 --central-density 0.96067 --out jorek_temperature_new
+
+# 3. check what a profile actually says, in eV and in log-slope
+python -m gsforge.two_point --report jorek_temperature --central-density 0.96067
+```
+
+The model solves, simultaneously,
+
+```
+T_u^{7/2} = T_t^{7/2} + (7/2) q_par L_par / kappa0e       electron conduction
+n_u T_u   = 2 n_t T_t                                    total pressure conserved
+q_par     = gamma n_t e T_t c_s                          sheath, c_s = sqrt(2 e T_t / m_i)
+```
+
+**Do not drop `T_t^{7/2}`.** In the regime that matters (`n_u = 1.4e19`, `q_par >= 50 MW/m²`)
+the SOL is sheath limited, and the conduction-only shortcut
+`T_u = (3.5 q_par L_par / kappa0)^{2/7}` underestimates `T_u` by **1.4–3.0×**
+(56/68/83/101 eV instead of 78/121/190/300 eV for deuterium at `L_par = 15–20 m`).
+Hydrogen runs ~20 % cooler than deuterium at the same flux, and that is the EHL case
+(`central_mass = 1`), so quote the gas.
+
+`build_sol_tail` returns the base profile **bitwise unchanged** below `--psi-join` (default
+`0.97`), blends a smoothstep handover up to `psi_N = 1`, and then follows
+`T_sep * exp(-(psi_N - 1) / (lambda_T / a_min))` down to a *soft* floor (a p-norm max, so the
+log-slope stays continuous where the tail meets the floor — a hard floor there recreates the very
+kink this exists to remove). The function asserts the result is finite, positive and monotone
+past the junction; rung 11 pins all of it.
+
+What it does **not** fix: the pedestal *shape* inside `psi_N < 1`. A profile falling from 3.4 keV
+at `psi_N = 0.95` to 63 eV at `psi_N = 1.00` collapses 55× in 3.4 cm, which no H-mode pedestal
+does; the tail is the outer half of that problem. Fix the target before blaming the inversion.
+
+---
+
 ## Bootstrap current (`--ffprime-mode sauter-bootstrap`)
 
 This branch builds `<j>(psi_N) = j_bs + c_oh * j_oh` on **every** Picard pass:
@@ -455,9 +507,23 @@ column the run falls back to `jshape-ref` and records
 
 Run either module with `--help` for the authoritative option list.
 
+### `python -m gsforge.two_point`
+
+| option | meaning |
+|---|---|
+| `--q`, `--L`, `--n` | parallel flux at the target [MW/m²] (comma list), connection length [m], upstream density [m⁻³] |
+| `--gas`, `--kappa0`, `--gamma` | ion mass (h/d/t), Spitzer conductivity, sheath transmission coefficient |
+| `--profile`, `--out` | read a `jorek_temperature`, write the retailed one |
+| `--tsep`, `--lambda-cm`, `--amin` | separatrix electron temperature [eV], decay length, minor radius |
+| `--central-density` | sets the eV-per-code-unit factor (`const.t_norm_eV_per_unit_electron`) |
+| `--psi-join`, `--floor-ev` | where the smoothstep handover starts/ends, and the soft floor |
+| `--report` | print `T_eV` and `dlnT/dpsi` at a few `psi_N` values, read-only |
+
+Run either module with `--help` for the authoritative option list.
+
 ---
 
-## Tests: the ten-rung ladder
+## Tests: the eleven-rung ladder
 
 ```bash
 python tests/run_all.py --reference <g-file>        # the full ladder
@@ -479,13 +545,14 @@ Each rung pins one link in the chain, so a failure names the broken link instead
 | 8 | end-to-end: `jorek_ffprime / eqdsk_new.df2 = 1.0`, `F(1) = F_vac`, `eqdsk_new` X-point `< 0.5 mm`, independent full-wall P2 JOREK-like GS X-point drift `< 1.5 mm` | a missing `/dpsi` in `jorek_ffprime`, or an exterior surface-current sheet, shifts X-points by tens to hundreds of mm once JOREK solves GS |
 | 9 | surface statistics close on the LCFS area (`0.3 %`) and the SOL tails are C1 at `psi_N = 1` | pixel-binned shell areas overshot the LCFS area by 49.86 % and injected 67.0 mm RMS noise into `<R>`, which then fed `J_phi` inversion |
 | 10 | the Sauter `L31` / `L34` / `L32` / `alpha` coefficients match JOREK's own `bootstrap_current` (compiled-Fortran oracle, 30 points, agreement `< 1e-12`), and `sauter_bootstrap` reproduces a 101-surface reference table for a **synthetic circular tokamak** (`tests/data/sauter_ref_synthetic.csv`, no device data) to `1e-9`, plus an `F -> -F` sign-invariance check; a fourth section checks `flux_surface_metrics` and `sauter_sigma_neo` against closed-form algebra on a circular flux function | a dropped `(1 - f_t)` factor or a swapped `Zeff` in one of the four sums shifts `I_bs` by tens of percent, and the equilibrium still closes and still looks smooth; a bad unit chain shifts it by a factor two while every intermediate quantity still looks plausible |
+| 11 | the two-point model carries exactly the sheath flux it was given (`< 1e-8` relative), conserves `n_u T_u = 2 n_t T_t`, and its coupled `T_u` sits strictly above the conduction-only shortcut at 50–400 MW/m²; `build_sol_tail` leaves the base bitwise untouched below `psi_join`, is continuous at `psi_N = 1`, and softens the junction's worst log-slope below the cliff's own | the shortcut `T_u = (3.5 q L / kappa)^{2/7}` looks like a formula and lands in a report 1.4–3× low; a tail with a slope kink or a shifted core re-solves the equilibrium the run started from, without failing |
 
 `test_encoding.py` runs inside rung 1 and is also callable alone: it fails on a BOM or on
 double-encoded comment text — neither of which breaks a run, both of which make the docs
 untrustworthy.
 
 Rungs 1, 3, 4, 5, 7, 8 and 9 need `EQDSK_REF` (or `--reference`) pointing at a readable
-g-file; rung 8 additionally needs a target table (default `examples/synthetic_target.csv`); rungs 2 and 6
+g-file; rung 8 additionally needs a target table (default `examples/synthetic_target.csv`); rungs 2, 6 and 11
 synthesise their own cases, and rung 10 reads only the shipped oracle table. A rung that cannot run exits with code `77` and prints `SKIP`,
 and **`SKIP` is not `PASS`**: `run_all.py` maps `77` to `SKIP` and says so in its last line.
 
@@ -583,6 +650,7 @@ gsforge/
   profiles.py          `jorek_density` / `jorek_temperature` / `jorek_ffprime` writers
   make_jorek_inputs.py assemble a complete JOREK input directory
   transport_inverse.py inverse steady-state transport (CLI)
+  two_point.py       coupled two-point model + jorek_temperature SOL tail (CLI)
   bootstrap.py         Sauter bootstrap current, ported from JOREK's Fortran
 tests/                 the ten-rung ladder, encoding test, manual JOREK validation
 tests/data/            the compiled-Fortran coefficient oracle used by rung 10
