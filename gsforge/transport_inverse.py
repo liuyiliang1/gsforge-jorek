@@ -716,6 +716,18 @@ def build_output(tab, args, norm):
     xg = tab["xg"]
     n_out = int(args.n_out)
     xn_out = np.linspace(0.0, float(args.xn_out_max), n_out)
+    # Optional fine spacing in the pedestal: the barrier is only ~0.03 wide in
+    # psi_N, so the 0.009 uniform step resolves it with a handful of points and
+    # JOREK's linear read-back turns that into visible corners.
+    _dlo = float(getattr(args, "dense_lo", 0.0) or 0.0)
+    _dhi = float(getattr(args, "dense_hi", 0.0) or 0.0)
+    _dst = float(getattr(args, "dense_step", 0.0) or 0.0)
+    if _dhi > _dlo >= 0.0 and _dst > 0.0:
+        _fine = np.arange(_dlo, _dhi + 0.5 * _dst, _dst)
+        _fine = _fine[(_fine >= 0.0) & (_fine <= float(args.xn_out_max))]
+        # Round before merging: 0.002*9 and 0.009*2 differ in the last bit and
+        # would otherwise survive as two rows printing the same psi_N.
+        xn_out = np.unique(np.round(np.concatenate([xn_out, _fine]), 6))
     i1 = int(np.searchsorted(xg, 1.0))
     if i1 >= xg.size:
         i1 = xg.size - 1
@@ -743,7 +755,11 @@ def build_output(tab, args, norm):
         # NOTE the (gamma-1): the ratio is defined in SI (D_SI = ratio * chi_SI),
         # and chi_SI/ZK_code = gamma0/((gamma-1)*t0) while D_SI/D_code = gamma0/t0,
         # so in code units D_code = ratio * ZK_code / (gamma-1).
-        dd = d_from_zk * zk / (norm.gamma - 1.0)
+        # NOTE: derive D from the *inverted* chi (zk_inv), not from the SOL-
+        # substituted one -- otherwise the chi ramp to 100 m^2/s multiplies
+        # into D and the --sol-d blend leaves a hump (12 m^2/s against a 5
+        # m^2/s plateau, 2026-12-15).
+        dd = d_from_zk * zk_inv / (norm.gamma - 1.0)
     if sol_d > 0.0:
         dd = _sol_blend(xn_out, dd, sol_d / norm.gamma0, sol_x0, sol_x1)
     rho_out = np.interp(xn_out, xg, tab["rho_g"],
@@ -1009,6 +1025,12 @@ def main(argv=None):
                     help="Whittaker penalty; <=0 picks it from the 2nd-difference "
                          "noise estimate")
     ap.add_argument("--n-out", type=int, default=201)
+    ap.add_argument("--dense-lo", type=float, default=0.0,
+                    help="psi_N where the output grid switches to the fine spacing")
+    ap.add_argument("--dense-hi", type=float, default=0.0,
+                    help="psi_N where the fine output spacing ends (<= dense-lo: off)")
+    ap.add_argument("--dense-step", type=float, default=0.0,
+                    help="fine psi_N spacing inside [--dense-lo, --dense-hi]")
     ap.add_argument("--xn-out-max", type=float, default=1.8,
                     help="upper psi_N bound of zkperp.dat / dperp.dat (default 1.8 "
                          "covers EHL outer wall psi_N~1.69 without extrapolation)")
