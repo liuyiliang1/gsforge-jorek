@@ -341,6 +341,13 @@ Useful options:
 * **Composite deposition** — `--heat-gauss-frac` or `--heat-gauss-ratio` (with
   `--heat-gauss-psin`, `--heat-gauss-sig`) matches JOREK's `heatsource` (tanh) + `heatsource_gauss`
   combination; source integrals are normalised strictly inside the LCFS (`--dep-xmax 1.0`).
+* **FEM geometry** — `--jorek-h5` evaluates `V'`, `<|grad psi|^2>`, `L_r` and the surface
+  averages on the JOREK finite-element mesh (cubic Hermite dofs from `jorek*.h5`, 5x5 Gauss per
+  element, coarea histogram with a psi_N Gaussian kernel) instead of the EQDSK raster, so a
+  pedestal 0.03 wide in psi_N is no longer sampled through the 129x129 g-file grid. The
+  confined-core gate defaults to the band between the two X points found on the mesh (the
+  double-null private-flux region sits outside them and would otherwise be counted); rung 12
+  checks it against the EQDSK geometry and end-to-end against `invert()`.
 * **Ohmic heating** — `--eta-ohmic <code eta>` adds JOREK's `(gamma-1) * eta(T) * <(j/R)^2>`
   term to the steady energy balance.
 * **Density-weighted `ZK_perp`** — on by default (`--zk-times-density`, `/ --no-zk-times-density`
@@ -503,7 +510,8 @@ column the run falls back to `jshape-ref` and records
 
 | option | meaning |
 |---|---|
-| `--gfile`, `--rho`, `--temp`, `--outdir` | inputs and outputs |
+| `--gfile`, `--rho`, `--temp`, `--outdir` | inputs and outputs (`--gfile` optional if `--jorek-h5` is given) |
+| `--jorek-h5`, `--jorek-psi-axis`, `--jorek-psi-bnd`, `--jorek-z-window`, `--jorek-n-gauss`, `--jorek-kde-bw` | flux-surface geometry on the JOREK finite-element mesh (cubic Hermite, 5x5 Gauss, coarea V'(psi_N) with a psi_N Gaussian kernel; default topology gate = between the two X points found on the mesh). `--eta-ohmic` still needs `--gfile` |
 | `--power-MW`, `--part-total`, `--central-mass` | total heating power, particle throughput, `central_mass` in AMU |
 | `--eta-ohmic` | add Ohmic heating at the given code `eta` |
 | `--heat-gauss-frac` / `--heat-gauss-ratio`, `--heat-gauss-psin`, `--heat-gauss-sig` | Gaussian part of the deposition |

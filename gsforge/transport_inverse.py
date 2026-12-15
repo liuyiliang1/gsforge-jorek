@@ -431,6 +431,9 @@ def ohmic_power_profile(g, geo, T_g, eta_ohmic, gamma=const.GAMMA_JOREK,
     eta0 = float(eta_ohmic or 0.0)
     if eta0 <= 0.0:
         return np.zeros_like(xg), 0.0
+    if g is None:
+        raise ValueError("--eta-ohmic > 0 needs the g-file (dpr/df2 tables): "
+                         "jorek-h5-only geometry cannot compute Ohmic heating")
 
     nr = int(g["nr"])
     xn_g = np.linspace(0.0, 1.0, nr)
@@ -938,7 +941,24 @@ def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Invert steady-state D_perp / ZK_perp from a target profile "
                     "(JOREK model600 / Wiki normalization).")
-    ap.add_argument("--gfile", required=True)
+    ap.add_argument("--gfile", default=None,
+                    help="EQDSK g-file (required unless --jorek-h5 is given)")
+    ap.add_argument("--jorek-h5", default=None,
+                    help="JOREK finite-element mesh h5; use it for the flux-surface "
+                         "geometry instead of the EQDSK raster")
+    ap.add_argument("--jorek-psi-axis", type=float, default=None,
+                    help="psi at the magnetic axis in the h5 (default: nodal max)")
+    ap.add_argument("--jorek-psi-bnd", type=float, default=None,
+                    help="psi at the separatrix in the h5 (default: saddle value)")
+    ap.add_argument("--jorek-z-window", type=float, nargs=2, default=None,
+                    metavar=("ZMIN", "ZMAX"),
+                    help="topology gate for the confined core (default: between "
+                         "the two X points found on the mesh)")
+    ap.add_argument("--jorek-n-gauss", type=int, default=5,
+                    help="Gauss points per direction on the FEM elements")
+    ap.add_argument("--jorek-kde-bw", type=float, default=0.006,
+                    help="psi_N Gaussian kernel width for the coarea V'(psi_N) "
+                         "estimate on the FEM points (default 0.006)")
     ap.add_argument("--rho", required=True, help="jorek_density (psi_N, rho)")
     ap.add_argument("--temp", required=True, help="jorek_temperature (psi_N, T)")
     ap.add_argument("--power-MW", type=float, default=5.0,
@@ -1039,7 +1059,24 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     norm = Norm(args.central_density, args.central_mass)
-    g = read_eqdsk(args.gfile)
+    if args.gfile:
+        g = read_eqdsk(args.gfile)
+    elif not args.jorek_h5:
+        ap.error("one of --gfile or --jorek-h5 is required")
+    else:
+        g = None
+    if g is None and float(args.eta_ohmic or 0.0) > 0.0:
+        ap.error("--eta-ohmic > 0 needs --gfile (Ohmic uses the g-file dpr/df2)")
+    geo = None
+    if args.jorek_h5:
+        from .jorek_fem import fem_flux_geometry
+        geo = fem_flux_geometry(
+            args.jorek_h5,
+            np.linspace(args.xn_start, args.xn_geo_max, args.n_geo),
+            psi_ax=args.jorek_psi_axis, psi_bnd=args.jorek_psi_bnd,
+            n_gauss=args.jorek_n_gauss, kde_bw=args.jorek_kde_bw,
+            z_window=tuple(args.jorek_z_window) if args.jorek_z_window else None,
+        )
     xn, rho = read_profile(args.rho)
     xn_T, T_raw = read_profile(args.temp)
     if xn_T.shape != xn.shape or not np.allclose(xn_T, xn, rtol=0.0, atol=1e-9):
@@ -1049,7 +1086,7 @@ def main(argv=None):
     if np.any(rho <= 0) or np.any(T <= 0):
         raise ValueError("profiles must be strictly positive")
 
-    tab = invert(g, xn, rho, T, args.power_MW * 1e6, norm, args)
+    tab = invert(g, xn, rho, T, args.power_MW * 1e6, norm, args, geo=geo)
     xn_out, zk, dd, summary = build_output(tab, args, norm)
     summary["outputs"] = {"n_points": int(xn_out.size),
                           "psi_N_range": [float(xn_out[0]), float(xn_out[-1])]}
