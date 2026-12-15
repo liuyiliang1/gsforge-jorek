@@ -130,8 +130,6 @@ def main():
     g = ti.read_eqdsk(G)
     ge = ti.flux_geometry(g, levels)
     q = (0.2, 0.4, 0.6, 0.8, 0.95)
-    dV = np.max(np.abs(gf["V"] / np.interp(gf["xn"], ge["xn"], ge["V"]) - 1.0
-                       )[np.searchsorted(gf["xn"], q)] if False else 0.0)
     maxrel_V = max(abs(np.interp(x, gf["xn"], gf["V"])
                        / np.interp(x, ge["xn"], ge["V"]) - 1.0) for x in q)
     check("V vs EQDSK at 0.2/0.4/0.6/0.8/0.95", maxrel_V < 0.03,
@@ -171,9 +169,22 @@ def main():
           tab0["P_ohm_MW"] == 0.0 and np.isfinite(tab0["ZK"]).all(),
           "P_ohm=%.4f MW" % tab0["P_ohm_MW"])
     # gfile-only path unchanged
-    tab_g = ti.invert(g, xn, rho, T, 5.0e6, norm, A() if False else args, geo=None)
+    tab_g = ti.invert(g, xn, rho, T, 5.0e6, norm, args, geo=None)
     check("default (g-only) path unaffected", np.isfinite(tab_g["ZK"]).all(),
           "ZK_med=%.4g" % np.median(tab_g["ZK"]))
+
+    # pedestal-foot levels (0.98..0.995): the kernel right tail is cut at
+    # psi_N = 1, so without the erf boundary normalisation Vp and Lr are
+    # underestimated there (5 % at 0.99, ~20 % at 0.995 for bw=0.006)
+    qf = np.array([0.90, 0.95, 0.97, 0.98, 0.985, 0.99, 0.992, 0.995])
+    gfe = fem_flux_geometry(H5, qf, n_gauss=5, kde_bw=0.006)
+    gee = ti.flux_geometry(g, qf)
+    rVp = np.max(np.abs(gfe["Vp"] / gee["Vp"] - 1.0))
+    rLr = np.max(np.abs(gfe["Lr"] / gee["Lr"] - 1.0))
+    check("V' at pedestal foot 0.98..0.995 vs EQDSK", rVp < 0.08,
+          "max rel diff=%.4f" % rVp)
+    check("Lr at pedestal foot 0.98..0.995 vs EQDSK", rLr < 0.08,
+          "max rel diff=%.4f" % rLr)
     print("PASS rung12")
     return 0
 

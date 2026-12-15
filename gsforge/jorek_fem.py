@@ -33,8 +33,8 @@ scaled by ``size``,
 
 where ``H`` is JOREK's ``basisfunctions_2D_0``
 (``elements/mod_basisfunctions.f90:135-157``); the Fortran array is
-H(kf,kv) and the helper :func:`basis_H` returns the same layout as a
-(4,4) ``[kf, kv]`` array.  ``kf=0`` columns are the nodal values; the
+H(kf,kv) and the helper :func:`basis_H` returns the transposed view as a
+(4,4) ``[kv, kf]`` array.  ``kf=0`` columns are the nodal values; the
 others are the s/t derivative dofs.  Corner reproduction is exact to 0.
 
 Geometry is accumulated by a **coarea (thin-shell) estimate**: every
@@ -42,11 +42,20 @@ element is sampled at n x n Gauss points; each sample i contributes its
 volume dV_i, |grad psi|_i^2, |grad psi|_i, R_i, Z_i with its psi_N_i.
 A Gaussian kernel of width ``kde_bw`` in psi_N then gives, at each level,
 
-    V'(psi_N)       = sum_i dV_i K((x - x_i)/bw) / (bw * abs_dpsi)
+    V'(psi_N)       = sum_i dV_i K((x - x_i)/bw) / (norm * cdf_mass * abs_dpsi)
     <|grad psi|^2>  = sum_i dV_i |grad psi|_i^2 K / sum_i dV_i K
-    Lr              = sum_i dV_i |grad psi|_i K / (bw * abs_dpsi)
+    Lr              = sum_i dV_i |grad psi|_i K / (norm * cdf_mass * abs_dpsi)
     <R^2>           = sum_i dV_i R_i^2 K / sum_i dV_i K
     <1/R^2>         = sum_i (dV_i / R_i^2) K / sum_i dV_i K
+
+with ``norm = bw*sqrt(2*pi)`` and ``cdf_mass`` the fraction of the Gaussian
+kernel that falls inside the sampled domain ``psi_N in [0, 1]`` (the
+sample set is hard-cut at the separatrix).  The ``cdf_mass`` factor
+(``erf``) matters only for the densities ``V'`` and ``Lr``: without it the
+right tail of the kernel has no samples at the pedestal foot and the two
+are underestimated by 5 % at 0.99 and ~20 % at 0.995 (bw=0.006); the
+weighted means cancel the factor identically because it does not depend on
+the sample.
 
 which is the same physical convention as the EQDSK line integrals in
 ``transport_inverse.flux_geometry``: V' per unit |psi| and Lr = oint 2 pi R dl.
@@ -64,8 +73,9 @@ region sits OUTSIDE both X points (|Z| > |Z_xpt|, psi_N 0.958..1.0 on the
 reference mesh, 0.44 m^3 = 2.4 % of the core volume).  A plain
 ``psi > level`` mask would count it in the core.  The default topology
 gate is therefore ``z_lower <= Z <= z_upper`` with z_lower/z_upper the
-two saddle points found on the mesh (1.33419 / -1.33521 on the reference
-h5); it may be overridden via ``z_window=(zmin, zmax)``.
+two saddle points found on the mesh (|Z| ~ 1.3349 on the reference
+h5, taken at the refined X point); it may be overridden via
+``z_window=(zmin, zmax)``.
 
 The ``psi -> psi_N`` map is affine and stated by the equilibrium, not
 fitted::
@@ -75,7 +85,9 @@ fitted::
 with psi_ax = nodal maximum (0.64935119) and psi_bd = separatrix value at
 the X point (0.21587272, identical to the 0.995-surface extrapolation from
 ``equilibrium.txt`` to 4e-7).  The value is signed: dpsi < 0 here and the
-code never assumes psi_bd > psi_ax.
+code never assumes psi_bd > psi_ax.  The automatic axis is the nodal
+*maximum*; an equilibrium with the opposite psi sign must pass
+``psi_ax`` explicitly (the CLI does this through ``--jorek-psi-axis``).
 """
 
 import numpy as np
@@ -241,7 +253,6 @@ def quad_points(frame, n_gauss=5):
     wg = 0.5 * gw
     nq = n_gauss * n_gauss
     names = ("dV", "R", "Z", "P", "g", "e", "s", "t")
-    from scipy.spatial import cKDTree  # noqa: F401  (keeps scipy as the solver dep)
 
     out = {k: np.empty(ne * nq) for k in names}
     q = 0
@@ -288,8 +299,12 @@ def _psi_window(frame, pts):
     """Search band for the X point: the lower part of the core flux span."""
     psi_ax = float(frame["psi"][:, 0].max())
     psi_min = float(pts["P"].min())
-    dp = psi_ax - psi_min
-    return psi_ax - 0.95 * dp, psi_ax - 0.35 * dp
+    p_max = max(psi_ax, float(pts["P"].max()))
+    dp = p_max - psi_min
+    sgn = 1.0 if psi_ax >= 0.5 * (psi_min + p_max) else -1.0
+    lo = psi_ax - sgn * 0.95 * dp
+    hi = psi_ax - sgn * 0.35 * dp
+    return min(lo, hi), max(lo, hi)
 
 
 def find_saddles(frame, pts=None, z_split=0.3):
@@ -306,18 +321,17 @@ def find_saddles(frame, pts=None, z_split=0.3):
         g2 = np.where(m, pts["g"] ** 2, np.inf)
         k = int(np.argmin(g2))
         e = int(pts["e"][k])
-        psi_ref, s_ref, t_ref = _refine_saddle(
+        psi_ref, R_ref, Z_ref, g_ref, s_ref, t_ref = _refine_saddle(
             frame, e, float(pts["s"][k]), float(pts["t"][k]))
         out[name] = {
             "psi": psi_ref,
-            "g": float(pts["g"][k]),
-            "R": float(pts["R"][k]),
-            "Z": float(pts["Z"][k]),
+            "g": g_ref,
+            "R": R_ref,
+            "Z": Z_ref,
             "element": e,
-            "s": float(pts["s"][k]),
-            "t": float(pts["t"][k]),
+            "s": s_ref,
+            "t": t_ref,
         }
-        del s_ref, t_ref
     return out
 
 
@@ -353,8 +367,8 @@ def _refine_saddle(frame, e, s0, t0):
     res = minimize(f, [s0, t0], method="Nelder-Mead",
                    options={"xatol": 1e-10, "fatol": 1e-24, "maxiter": 600})
     s, t = np.clip(res.x, 0.0, 1.0)
-    _, _, P, _, _ = _eval_element(frame, dofs, e, float(s), float(t))
-    return float(P), float(s), float(t)
+    R, Z, P, gR, gZ = _eval_element(frame, dofs, e, float(s), float(t))
+    return float(P), float(R), float(Z), float(np.hypot(gR, gZ)), float(s), float(t)
 
 
 def psi_affine(frame, psi_ax=None, psi_bnd=None, pts=None, saddles=None):
@@ -393,36 +407,47 @@ def psi_affine(frame, psi_ax=None, psi_bnd=None, pts=None, saddles=None):
 # ---------------------------------------------------------------------------
 
 
-def _kde(x, w, y, grid, bw):
-    """Gaussian-kernel weighted mean of y at grid points (chunked)."""
+def _kde_all(x, w, g, R, grid, bw, lo=0.0, hi=1.0):
+    """Gaussian-kernel coarea quantities at ``grid`` in one K pass.
+
+    Returns ``(Vp_density, ang2_mean, Lr_density, R2_mean, invR2_mean)``.
+    The densities are divided by the kernel mass inside ``[lo, hi]`` (the
+    sample support ends at the separatrix); the means are ratios, so the
+    factor is identical in numerator and denominator and drops out.
+    """
+    from scipy.special import erf
+
     x = np.asarray(x, float)
     w = np.asarray(w, float)
-    y = np.asarray(y, float)
+    g = np.asarray(g, float)
+    R = np.asarray(R, float)
     grid = np.asarray(grid, float)
-    out = np.empty(grid.size)
-    chunk = 16
-    for i0 in range(0, grid.size, chunk):
-        g = grid[i0:i0 + chunk]
-        z = (g[:, None] - x[None, :]) / bw
-        K = np.exp(-0.5 * z * z)
-        out[i0:i0 + chunk] = (K @ (w * y)) / (K @ w)
-    return out
-
-
-def _kde_density(x, w, grid, bw):
-    """d/dx sum_i w_i * Phi((x - x_i)/bw)  (units of w per unit x)."""
-    x = np.asarray(x, float)
-    w = np.asarray(w, float)
-    grid = np.asarray(grid, float)
-    out = np.empty(grid.size)
-    chunk = 16
+    n = grid.size
+    Vp = np.empty(n)
+    ang2 = np.empty(n)
+    Lr = np.empty(n)
+    R2 = np.empty(n)
+    invR2 = np.empty(n)
     norm = bw * np.sqrt(2.0 * np.pi)
-    for i0 in range(0, grid.size, chunk):
-        g = grid[i0:i0 + chunk]
-        z = (g[:, None] - x[None, :]) / bw
+    inv_s2 = 1.0 / (np.sqrt(2.0) * bw)
+    wg = w * g
+    cdf_mass = 0.5 * (erf((hi - grid) * inv_s2) - erf((lo - grid) * inv_s2))
+    if np.any(cdf_mass <= 0.0):
+        raise RuntimeError("kde kernel mass inside [%g,%g] is zero at %s"
+                           % (lo, hi, grid[cdf_mass <= 0.0]))
+    denom = norm * cdf_mass
+    chunk = 16
+    for i0 in range(0, n, chunk):
+        gl = grid[i0:i0 + chunk]
+        z = (gl[:, None] - x[None, :]) / bw
         K = np.exp(-0.5 * z * z)
-        out[i0:i0 + chunk] = (K @ w) / norm
-    return out
+        S0 = K @ w
+        Vp[i0:i0 + chunk] = S0 / denom[i0:i0 + chunk]
+        ang2[i0:i0 + chunk] = (K @ (wg * g)) / S0
+        Lr[i0:i0 + chunk] = (K @ wg) / denom[i0:i0 + chunk]
+        R2[i0:i0 + chunk] = (K @ (w * R * R)) / S0
+        invR2[i0:i0 + chunk] = (K @ (w / (R * R))) / S0
+    return Vp, ang2, Lr, R2, invR2
 
 
 def fem_flux_geometry(h5_path, xn_levels=None, *, psi_ax=None, psi_bnd=None,
@@ -482,13 +507,11 @@ def fem_flux_geometry(h5_path, xn_levels=None, *, psi_ax=None, psi_bnd=None,
     if bw <= 0.0:
         raise ValueError("kde_bw must be > 0")
 
-    # KDE at the requested levels
+    # KDE at the requested levels (one kernel pass for all five quantities)
     R = pts["R"][keep]
-    Vp = _kde_density(x, w, xn_levels, bw) / abs_dpsi
-    ang2 = _kde(x, w, g * g, xn_levels, bw) / _kde(x, w, np.ones_like(g), xn_levels, bw)
-    Lr = _kde_density(x, w * g, xn_levels, bw) / abs_dpsi
-    R2avg = _kde(x, w, R * R, xn_levels, bw) / _kde(x, w, np.ones_like(g), xn_levels, bw)
-    invR2avg = _kde(x, w, 1.0 / (R * R), xn_levels, bw) / _kde(x, w, np.ones_like(g), xn_levels, bw)
+    rho0, ang2, Lr0, R2avg, invR2avg = _kde_all(x, w, g, R, xn_levels, bw)
+    Vp = rho0 / abs_dpsi
+    Lr = Lr0 / abs_dpsi
 
     if np.any(Vp <= 0.0) or not np.all(np.isfinite(Vp)):
         raise RuntimeError("non-positive V' from coarea estimate at %s"
