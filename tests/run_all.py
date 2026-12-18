@@ -48,6 +48,7 @@ RUNGS = [
     ("10 bootstrap coeffs",   "rung10_bootstrap.py",      False),
     ("11 two-point + SOL",    "rung11_two_point_sol_tail.py", False),
     ("12 JOREK FEM geometry", "rung12_jorek_fem_geometry.py", False),
+    ("13 param family + scan", "rung13_param_scan.py", False),
 ]
 
 
