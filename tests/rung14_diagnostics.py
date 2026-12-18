@@ -253,13 +253,46 @@ def profile_deviation_checks():
         e6 = (rc == 0 and "== outer (LFS) ==" in text and "== inner (HFS) ==" in text
               and os.path.isfile(js) and os.path.isfile(csvs)
               and json.load(open(js))["sides"].keys() == {"outer", "inner"})
+        # an empty SOL band on the inner branch (psi max = 1.02) used to crash
+        # _rates(); its increments must be None while valid bands keep rates.
+        psi_no_sol = np.concatenate([[0.01], np.linspace(0.05, 1.02, 60)])
+        sol_paths = []
+        for step, psi_use in ((1500, psi_f), (1600, psi_no_sol),
+                              (1700, psi_no_sol), (1800, psi_f)):
+            path = os.path.join(td, "exprs_inner-nosol_s%06d.dat" % step)
+            rel = np.zeros_like(psi_use)
+            ped_m = (psi_use >= 0.90) & (psi_use < 0.98)
+            rel[ped_m] = 0.10 * (1.0 + (step - 1500) / 1000.0)
+            sol_m = psi_use > 1.02
+            rel[sol_m] = 0.30
+            _write_expr(path, step, psi_use, n_t * (1.0 + rel),
+                        Te_t * (1.0 + rel), reverse=True)
+            sol_paths.append(path)
+        rep2 = pd.diagnose(rho_t, temp_t, inner_patterns=sol_paths, central_density=cd)
+        rows2 = rep2["sides"]["inner"]["rows"]
+        inc2 = rep2["sides"]["inner"]["increments"]
+        sol_rows = [r for r in rows2 if r["band"] == "sol" and r["variable"] == "ne"]
+        step1600 = next(r for r in sol_rows if r["step"] == 1600)
+        sol_incs = [x for x in inc2 if x["band"] == "sol"]
+        ped_incs = [x for x in inc2 if x["band"] == "pedestal"
+                    and x["variable"] == "ne" and x["step_to"] == 1700]
+        e7 = (step1600["n"] == 0 and step1600["signed_median_rel"] is None
+              and step1600["mae_rel"] is None
+              and all(x["mae_rate_per_100steps"] is None
+                      and x["signed_rate_per_100steps"] is None
+                      and x["decay_ratio_mae"] is None for x in sol_incs)
+              and len(ped_incs) == 1 and ped_incs[0]["mae_rate_per_100steps"] is not None
+              and ped_incs[0]["decay_ratio_mae"] is not None)
+        fmt2 = pd.format_report(rep2)
+        e8 = ("inner (HFS)" in fmt2 and "ne       sol" in fmt2
+              and json.dumps(rep2, allow_nan=False).count('"n": 0') >= 2)
         print("    profile deviation: steps/band stats/rates/decay/sides/exclusion/CLI",
-              e1, e2, e3, e4, e5, e6)
+              e1, e2, e3, e4, e5, e6, e7, e8)
         print("      pedestal ne step1000: bias=%+.3f MAE=%.3f; "
               "900->1100 rate=%.3f decay=%.3f"
               % (row1000["signed_median_rel"], row1000["mae_rel"],
                  inc["mae_rate_per_100steps"], inc["decay_ratio_mae"]))
-        return all((e1, e2, e3, e4, e5, e6))
+        return all((e1, e2, e3, e4, e5, e6, e7, e8))
 
 
 def main():

@@ -234,29 +234,44 @@ def _rates(rows):
                 dt = row["step"] - prev_row["step"]
                 if dt <= 0:
                     raise ValueError("profile frames must have increasing steps")
+                # A band can be empty at a given step (n == 0): its metrics are
+                # None.  There is then no increment to report.  Do not carry a
+                # stale rate across the gap into the decay ratio either.
+                valid = (prev_row.get("n", 0) > 0 and row.get("n", 0) > 0 and
+                         prev_row.get("signed_median_rel") is not None and
+                         row.get("signed_median_rel") is not None and
+                         prev_row.get("mae_rel") is not None and
+                         row.get("mae_rel") is not None)
                 inc = {
                     "variable": row["variable"], "band": row["band"],
                     "step_from": prev_row["step"], "step_to": row["step"],
                     "dt_steps": int(dt),
-                    "delta_signed_median_rel":
-                        row["signed_median_rel"] - prev_row["signed_median_rel"],
-                    "delta_mae_rel": row["mae_rel"] - prev_row["mae_rel"],
-                    "signed_rate_per_100steps":
-                        (row["signed_median_rel"] - prev_row["signed_median_rel"])
-                        * 100.0 / dt,
-                    "mae_rate_per_100steps":
-                        (row["mae_rel"] - prev_row["mae_rel"]) * 100.0 / dt,
+                    "delta_signed_median_rel": None,
+                    "delta_mae_rel": None,
+                    "signed_rate_per_100steps": None,
+                    "mae_rate_per_100steps": None,
                     "decay_ratio_mae": None,
                     "decay_ratio_signed": None,
                 }
-                if prev_mae_rate not in (None, 0.0):
-                    inc["decay_ratio_mae"] = (
-                        abs(inc["mae_rate_per_100steps"]) / abs(prev_mae_rate))
-                if prev_signed_rate not in (None, 0.0):
-                    inc["decay_ratio_signed"] = (
-                        abs(inc["signed_rate_per_100steps"]) / abs(prev_signed_rate))
-                prev_mae_rate = inc["mae_rate_per_100steps"]
-                prev_signed_rate = inc["signed_rate_per_100steps"]
+                if valid:
+                    delta_signed = (row["signed_median_rel"]
+                                    - prev_row["signed_median_rel"])
+                    delta_mae = row["mae_rel"] - prev_row["mae_rel"]
+                    inc["delta_signed_median_rel"] = delta_signed
+                    inc["delta_mae_rel"] = delta_mae
+                    inc["signed_rate_per_100steps"] = delta_signed * 100.0 / dt
+                    inc["mae_rate_per_100steps"] = delta_mae * 100.0 / dt
+                    if prev_mae_rate not in (None, 0.0):
+                        inc["decay_ratio_mae"] = (
+                            abs(inc["mae_rate_per_100steps"]) / abs(prev_mae_rate))
+                    if prev_signed_rate not in (None, 0.0):
+                        inc["decay_ratio_signed"] = (
+                            abs(inc["signed_rate_per_100steps"]) / abs(prev_signed_rate))
+                    prev_mae_rate = inc["mae_rate_per_100steps"]
+                    prev_signed_rate = inc["signed_rate_per_100steps"]
+                else:
+                    prev_mae_rate = None
+                    prev_signed_rate = None
                 increments.append(inc)
             prev_row = row
     return increments
@@ -366,9 +381,11 @@ def format_report(report):
                          else 100.0 * row["mae_rel"], "%6.3f"),
                    _fmt(None if row["max_abs_rel"] is None
                          else 100.0 * row["max_abs_rel"], "%6.3f"),
-                   _fmt(None if x is None else
+                   _fmt(None if x is None or
+                        x["signed_rate_per_100steps"] is None else
                         100.0 * x["signed_rate_per_100steps"], "%11.3f"),
-                   _fmt(None if x is None else
+                   _fmt(None if x is None or
+                        x["mae_rate_per_100steps"] is None else
                         100.0 * x["mae_rate_per_100steps"], "%10.3f"),
                    _fmt(None if x is None else x["decay_ratio_mae"], "%10.3f")))
     return "\n".join(lines)
