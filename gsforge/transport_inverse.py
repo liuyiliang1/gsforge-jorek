@@ -714,6 +714,32 @@ def _sol_blend(xn_out, y, y_sol, x0, x1):
     return y * (1.0 - w) + float(y_sol) * w
 
 
+def c2_window(x, lo, hi, sig):
+    """C2 plateau window: 1 on ``[lo, hi]``, 0 outside ``[lo-sig, hi+sig]``.
+
+    Both transitions use the quintic smoothstep
+    ``6 t^5 - 15 t^4 + 10 t^3``, whose first and second derivatives vanish at
+    both ends.  Multiplying the two edges therefore leaves the window and its
+    first two derivatives continuous everywhere.  This is a shape function,
+    not a physical law: it exists so a pedestal-only multiplier can be applied
+    without putting a kink into ``D_perp(psi_N)``.
+    """
+    x = np.asarray(x, dtype=float)
+    lo, hi, sig = float(lo), float(hi), float(sig)
+    if not (np.isfinite(lo) and np.isfinite(hi) and np.isfinite(sig)):
+        raise ValueError("D pedestal window bounds and width must be finite")
+    if lo < 0.0 or hi <= lo:
+        raise ValueError("--d-ped-range must satisfy 0 <= LO < HI")
+    if sig <= 0.0:
+        raise ValueError("--d-ped-sig must be positive")
+
+    def smooth(t):
+        t = np.clip(t, 0.0, 1.0)
+        return t * t * t * (6.0 * t * t - 15.0 * t + 10.0)
+
+    return smooth((x - (lo - sig)) / sig) * smooth(((hi + sig) - x) / sig)
+
+
 def build_output(tab, args, norm):
     """Profile files + tables on a clean psi_N grid."""
     xg = tab["xg"]
@@ -763,6 +789,32 @@ def build_output(tab, args, norm):
         # into D and the --sol-d blend leaves a hump (12 m^2/s against a 5
         # m^2/s plateau, 2026-12-15).
         dd = d_from_zk * zk_inv / (norm.gamma - 1.0)
+    # Optional pedestal-only multiplier on D.  It is applied after the
+    # d_from_zk construction and before the SOL blend, so the coefficient that
+    # reaches the SOL remains exactly the stated --sol-d plateau.  scale=1.0
+    # skips the arithmetic entirely: the default output is bitwise unchanged.
+    ped_scale = float(getattr(args, "d_ped_scale", 1.0))
+    ped_meta = None
+    if not np.isfinite(ped_scale) or ped_scale <= 0.0:
+        raise ValueError("--d-ped-scale must be positive")
+    if ped_scale != 1.0:
+        ped_range = getattr(args, "d_ped_range", None) or (0.90, 0.98)
+        if len(ped_range) != 2:
+            raise ValueError("--d-ped-range needs exactly two values: LO HI")
+        ped_lo, ped_hi = float(ped_range[0]), float(ped_range[1])
+        ped_sig = float(getattr(args, "d_ped_sig", 0.01))
+        ped_w = c2_window(xn_out, ped_lo, ped_hi, ped_sig)
+        dd = dd * (1.0 + (ped_scale - 1.0) * ped_w)
+        ped_meta = {
+            "scale": ped_scale,
+            "plateau_psi_N": [ped_lo, ped_hi],
+            "edge_width_psi_N": ped_sig,
+            "ramp_intervals_psi_N": [[ped_lo - ped_sig, ped_lo],
+                                     [ped_hi, ped_hi + ped_sig]],
+            "window": "C2 quintic; 1 on the plateau, 0 outside plateau+edge",
+            "applied_after": "d_from_zk" if d_from_zk > 0.0 else "inversion",
+            "applied_before": "sol_d_blend",
+        }
     if sol_d > 0.0:
         dd = _sol_blend(xn_out, dd, sol_d / norm.gamma0, sol_x0, sol_x1)
     rho_out = np.interp(xn_out, xg, tab["rho_g"],
@@ -854,6 +906,8 @@ def build_output(tab, args, norm):
         "files": {"zkperp.dat": p_zk, "dperp.dat": p_d,
                   "zkperp_SI.dat": p_zk_si, "dperp_SI.dat": p_d_si},
     }
+    if ped_meta is not None:
+        summary["pedestal_D"] = ped_meta
     return xn_out, zk, dd, summary
 
 
@@ -1037,6 +1091,21 @@ def main(argv=None):
                     help="build D_perp = ratio * ZK_perp instead of inverting the "
                          "particle balance (needed when there is no core particle "
                          "source: 1/|dn/dpsi| then produces a spurious spike)")
+    ap.add_argument("--d-ped-scale", type=float, default=1.0,
+                    help="multiply D_perp by this factor inside the pedestal "
+                         "window (default 1.0 = disabled, output unchanged)")
+    ap.add_argument("--d-ped-range", type=float, nargs=2, default=(0.90, 0.98),
+                    metavar=("LO", "HI"),
+                    help="psi_N plateau where --d-ped-scale is applied at full "
+                         "strength (default 0.90 0.98)")
+    ap.add_argument("--d-ped-sig", type=float, default=0.01,
+                    help="width of each C2 transition outside --d-ped-range "
+                         "(default 0.01; ramps over LO-SIG..LO and HI..HI+SIG)")
+    ap.add_argument("--two-point-geometry", default="",
+                    help="optional JSON/key=value file with measured n_sep_m3, "
+                         "L_parallel_m and A_parallel_m2; writes a read-only "
+                         "two-point diagnostic block into the report using this "
+                         "run's P_ext+P_ohm")
     ap.add_argument("--smooth", dest="smooth", action="store_true", default=True,
                     help="smooth the resolved window before writing (default)")
     ap.add_argument("--no-smooth", dest="smooth", action="store_false",
@@ -1090,6 +1159,20 @@ def main(argv=None):
     xn_out, zk, dd, summary = build_output(tab, args, norm)
     summary["outputs"] = {"n_points": int(xn_out.size),
                           "psi_N_range": [float(xn_out[0]), float(xn_out[-1])]}
+    if getattr(args, "two_point_geometry", ""):
+        from .two_point import (diagnose_case, load_case_geometry,
+                                KAPPA0E, GAMMA_SHEATH)
+        geom = load_case_geometry(args.two_point_geometry)
+        summary["two_point"] = diagnose_case(
+            tab["P_ext_MW"], tab["P_ohm_MW"],
+            geom["n_sep_m3"], geom["L_parallel_m"], geom["A_parallel_m2"],
+            power_fraction=geom.get("power_fraction", 1.0),
+            ion_mass_amu=geom.get("ion_mass_amu", float(args.central_mass)),
+            kappa0e=geom.get("kappa0e", KAPPA0E),
+            gamma=geom.get("gamma_sheath", GAMMA_SHEATH),
+            T_sep_observed_eV=geom.get("T_sep_observed_eV"))
+        summary["two_point"]["geometry_source"] = os.path.abspath(
+            args.two_point_geometry)
     if not args.no_fig:
         try:
             summary["figures"] = [_figures(tab, xn_out, zk, dd, xn, rho, T,
@@ -1127,6 +1210,22 @@ def main(argv=None):
     print("== D_perp (code & SI [m2/s]) ==")
     for k, v in summary["D_perp"].items():
         print("  %-30s %g" % (k, v))
+    if "pedestal_D" in summary:
+        ped = summary["pedestal_D"]
+        print("  pedestal D: x%g on psi_N [%g, %g], C2 edge %.3g"
+              % (ped["scale"], ped["plateau_psi_N"][0],
+                 ped["plateau_psi_N"][1], ped["edge_width_psi_N"]))
+    if "two_point" in summary:
+        tp = summary["two_point"]
+        print("== two-point diagnostic (read-only) ==")
+        print("  P_ext=%.3f MW  P_ohm=%.3f MW  P_SOL=%.3f MW  q_par=%.3f MW/m2"
+              % (tp["P_ext_MW"], tp["P_ohm_MW"], tp["P_SOL_MW"],
+                 tp["q_parallel_mw"]))
+        print("  n_sep=%.4e m^-3  L_par=%.4g m  A_par=%.4g m^2"
+              % (tp["n_u_m3"], tp["L_parallel_m"], tp["A_parallel_m2"]))
+        print("  T_u=%.1f eV  T_t=%.1f eV  (conduction-only %.1f eV)  %s"
+              % (tp["T_u_eV"], tp["T_t_eV"],
+                 tp["T_u_conduction_only_eV"], tp["regime"]))
     print("wrote %s" % args.outdir)
     return 0
 

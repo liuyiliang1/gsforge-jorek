@@ -362,6 +362,15 @@ Useful options:
 * **Smoothing** — a Whittaker smoother on `log(y)`; `--smooth-lam 0` auto-selects from the
   second-difference noise estimate, `--no-smooth` keeps raw pointwise values. Beyond
   `--xn-valid-max` (default 0.92) the last resolved value is held out to `--xn-out-max` (default 1.8).
+* **Pedestal-only `D` control** — `--d-ped-scale` (default `1.0`, disabled) multiplies `D_perp`
+  independently of `chi` inside `--d-ped-range LO HI` (default `0.90 0.98`). The edges use a
+  C2 quintic ramp of width `--d-ped-sig` (default `0.01`) outside the plateau, so the profile
+  and its first two derivatives stay continuous. The multiplier is applied after `--d-from-zk`
+  and before `--sol-d`, leaving the SOL plateau unchanged. With the default scale the
+  arithmetic is skipped and `zkperp.dat` / `dperp.dat` are byte-identical to the unmodified code.
+* **Read-only two-point diagnostic** — `--two-point-geometry <json>` reads measured
+  `n_sep_m3`, `L_parallel_m` and `A_parallel_m2` from this case and adds a `two_point` block
+  to the report, using the run's own `P_ext_MW + P_ohm_MW` (never a hard-coded power).
 
 The round trip is tested: forward-solve a constant `ZK`, invert it back, recover `2.5e-3`.
 
@@ -521,6 +530,27 @@ column the run falls back to `jshape-ref` and records
 
 Run either module with `--help` for the authoritative option list.
 
+### Profile deviation against the true target
+
+`gsforge.profile_deviation` compares outer (LFS) and inner (HFS) postproc frames with the
+actual target files, never with step 0 and never after averaging the two sides:
+
+```bash
+python -m gsforge.profile_deviation \
+  --rho-target jorek_density --temp-target jorek_temperature \
+  --outer "data/exprs_outer-midplane_s*.dat" \
+  --inner "data/exprs_inner-midplane_s*.dat" \
+  --central-density 0.96067 --json-out deviation.json --csv-out deviation.csv
+```
+
+The four default bands are core `< 0.90`, pedestal `0.90–0.98`, separatrix `0.98–1.02`
+and SOL `> 1.02` (change with `--band-edges`). Each band reports the median signed relative
+deviation `(frame-target)/target`, its mean absolute value and maximum absolute deviation.
+Consecutive frames are also converted to per-100-step rates; `decay_ratio_mae` is the current
+absolute MAE rate divided by the previous one (below 1 means the relaxation is slowing).
+Postproc nodes outside the target file's `psi_N` range are excluded and counted in
+`frames[].excluded_outside_target` rather than extrapolated.
+
 ### `python -m gsforge.two_point`
 
 | option | meaning |
@@ -532,12 +562,16 @@ Run either module with `--help` for the authoritative option list.
 | `--central-density` | sets the eV-per-code-unit factor (`const.t_norm_eV_per_unit_electron`) |
 | `--psi-join`, `--floor-ev` | where the smoothstep handover starts/ends, and the soft floor |
 | `--report` | print `T_eV` and `dlnT/dpsi` at a few `psi_N` values, read-only |
+| `--case-report` | read `P_ext_MW`, `P_ohm_MW` from a `transport_inverse.json` for a read-only case diagnostic |
+| `--n-sep`, `--n-sep-from` | measured upstream density [m⁻³], or take `ne` at `Psi_N=1.0` (and `Te` if `--tsep-observed` is absent) from a postproc file |
+| `--L-par`, `--A-par`, `--power-fraction` | measured connection length [m], total parallel exhaust area [m²], fraction of `P_ext+P_ohm` entering the SOL |
+| `--tsep-observed`, `--json-out` | optional measured separatrix electron temperature [eV] and diagnostic JSON |
 
 Run either module with `--help` for the authoritative option list.
 
 ---
 
-## Tests: the eleven-rung ladder
+## Tests: the fourteen-rung ladder
 
 ```bash
 python tests/run_all.py --reference <g-file>        # the full ladder

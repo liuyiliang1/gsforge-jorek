@@ -48,6 +48,7 @@ dev = ["pytest>=7", "h5py>=3.8"]
 gsforge = "gsforge.rebuild:main"
 gsforge-transport = "gsforge.transport_inverse:main"
 gsforge-two-point = "gsforge.two_point:main"
+gsforge-profile-deviation = "gsforge.profile_deviation:main"
 
 [project.urls]
 Homepage = "https://github.com/liuyiliang1/gsforge-jorek"

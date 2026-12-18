@@ -41,6 +41,8 @@ of the *total* temperature; the electron temperature in eV is
 ``T_tot_eV = 2 * T_e_eV`` for the single-temperature model600.
 """
 import argparse
+import json
+import os
 import sys
 
 import numpy as np
@@ -275,6 +277,192 @@ def diagnose(psi, T_code, unit_eV, psi_list=(0.90, 0.95, 0.98, 1.00, 1.02, 1.05,
 
 
 # --------------------------------------------------------------------------------------
+# read-only case diagnostic: power budget + measured geometry
+# --------------------------------------------------------------------------------------
+def _positive_finite(value, name, allow_zero=False):
+    try:
+        x = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("%s must be a number, got %r" % (name, value))
+    if not np.isfinite(x):
+        raise ValueError("%s must be finite, got %r" % (name, value))
+    if x < 0.0 or (not allow_zero and x <= 0.0):
+        raise ValueError("%s must be %s, got %r"
+                         % (name, "non-negative" if allow_zero else "positive", value))
+    return x
+
+
+def read_power_budget(report_path):
+    """Read ``P_ext``, ``P_ohm`` and their sum from a transport_inverse report.
+
+    The numbers are used as recorded; nothing here assumes a value such as
+    "32.5 MW".  Both the nested ``power_budget_MW`` block written by
+    ``gsforge.transport_inverse`` and a flat mapping with ``P_ext_MW`` /
+    ``P_ohm_MW`` are accepted.  A reported total that disagrees with the sum
+    of the two measured channels is rejected instead of silently picked.
+    """
+    path = os.path.abspath(os.fspath(report_path))
+    try:
+        with open(path, "r", encoding="utf-8-sig") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise ValueError("cannot read power-budget report %s: %s" % (path, exc))
+    if not isinstance(doc, dict):
+        raise ValueError("%s: report root must be a JSON object" % path)
+    pb = doc.get("power_budget_MW", doc)
+    if not isinstance(pb, dict) or "P_ext_MW" not in pb or "P_ohm_MW" not in pb:
+        raise ValueError(
+            "%s: need power_budget_MW.P_ext_MW and P_ohm_MW "
+            "(or top-level P_ext_MW, P_ohm_MW)" % path)
+    p_ext = _positive_finite(pb["P_ext_MW"], "P_ext_MW", allow_zero=True)
+    p_ohm = _positive_finite(pb["P_ohm_MW"], "P_ohm_MW", allow_zero=True)
+    p_tot = p_ext + p_ohm
+    if p_tot <= 0.0:
+        raise ValueError("%s: P_ext_MW + P_ohm_MW must be positive" % path)
+    if "P_tot_MW" in pb:
+        reported = _positive_finite(pb["P_tot_MW"], "P_tot_MW")
+        if abs(reported - p_tot) > 1e-6 * max(1.0, abs(p_tot)):
+            raise ValueError(
+                "%s: P_tot_MW=%.10g disagrees with P_ext+P_ohm=%.10g"
+                % (path, reported, p_tot))
+    return {"P_ext_MW": p_ext, "P_ohm_MW": p_ohm, "P_tot_MW": p_tot,
+            "source": path}
+
+
+def load_case_geometry(geometry):
+    """Read measured two-point inputs from a JSON or simple key=value file.
+
+    Required physical inputs (no defaults)::
+
+        n_sep_m3        upstream/separatrix density [m^-3]
+        L_parallel_m    upstream-to-target connection length [m]
+        A_parallel_m2   total parallel power-exhaust area [m^2]
+
+    Optional fields are ``power_fraction`` (fraction of P_tot reaching the SOL,
+    default 1.0), ``ion_mass_amu``, ``kappa0e``, ``gamma_sheath`` and
+    ``T_sep_observed_eV``.  They are measurements/configurations supplied by
+    the case, not inferred here.
+    """
+    if isinstance(geometry, dict):
+        doc = dict(geometry)
+    else:
+        path = os.path.abspath(os.fspath(geometry))
+        with open(path, "r", encoding="utf-8-sig") as fh:
+            text = fh.read()
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            doc = {}
+            for raw in text.splitlines():
+                line = raw.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                if "=" in line:
+                    key, value = line.split("=", 1)
+                else:
+                    parts = line.split(None, 1)
+                    if len(parts) != 2:
+                        continue
+                    key, value = parts
+                try:
+                    doc[key.strip()] = float(value.strip())
+                except ValueError:
+                    raise ValueError("cannot parse geometry line %r" % raw)
+        if not isinstance(doc, dict):
+            raise ValueError("geometry file must contain a JSON object or key=value lines")
+    for nested in ("two_point_inputs", "geometry"):
+        if isinstance(doc.get(nested), dict):
+            merged = dict(doc)
+            merged.update(doc[nested])
+            doc = merged
+
+    aliases = {
+        "n_sep_m3": ("n_sep_m3", "n_sep", "n_u_m3", "n_u"),
+        "L_parallel_m": ("L_parallel_m", "L_parallel", "L_par_m", "L_par"),
+        "A_parallel_m2": ("A_parallel_m2", "A_parallel", "A_par_m2", "A_par"),
+    }
+    out = {}
+    for canonical, names in aliases.items():
+        value = None
+        for name in names:
+            if name in doc:
+                value = doc[name]
+                break
+        if value is None:
+            raise ValueError("geometry is missing measured %s" % canonical)
+        out[canonical] = _positive_finite(value, canonical)
+    optional = ("power_fraction", "ion_mass_amu", "kappa0e", "gamma_sheath",
+                "T_sep_observed_eV")
+    for name in optional:
+        if name in doc and doc[name] is not None:
+            out[name] = _positive_finite(doc[name], name)
+    if "power_fraction" in out and out["power_fraction"] > 1.0:
+        raise ValueError("power_fraction must be in (0, 1]")
+    return out
+
+
+def diagnose_case(p_ext_mw, p_ohm_mw, n_sep_m3, L_parallel_m, A_parallel_m2,
+                  power_fraction=1.0, ion_mass_amu=1.0, kappa0e=KAPPA0E,
+                  gamma=GAMMA_SHEATH, T_floor_eV=1.0,
+                  T_sep_observed_eV=None):
+    """Run the coupled two-point model from measured power and geometry.
+
+    ``q_parallel = power_fraction * (P_ext + P_ohm) / A_parallel``.  This is a
+    diagnostic only: no profile file is modified and no transport coefficient
+    is changed.
+    """
+    p_ext = _positive_finite(p_ext_mw, "P_ext_MW", allow_zero=True)
+    p_ohm = _positive_finite(p_ohm_mw, "P_ohm_MW", allow_zero=True)
+    p_tot = p_ext + p_ohm
+    if p_tot <= 0.0:
+        raise ValueError("P_ext_MW + P_ohm_MW must be positive")
+    f_sol = _positive_finite(power_fraction, "power_fraction")
+    if f_sol > 1.0:
+        raise ValueError("power_fraction must be in (0, 1]")
+    n_sep = _positive_finite(n_sep_m3, "n_sep_m3")
+    L_par = _positive_finite(L_parallel_m, "L_parallel_m")
+    A_par = _positive_finite(A_parallel_m2, "A_parallel_m2")
+    mass = _positive_finite(ion_mass_amu, "ion_mass_amu")
+    q_par = p_tot * f_sol / A_par
+    r = solve_two_point(q_par, L_par, n_u=n_sep, ion_mass_amu=mass,
+                        kappa0e=kappa0e, gamma=gamma,
+                        T_floor_eV=T_floor_eV)
+    out = dict(r)
+    out.update({
+        "read_only": True,
+        "P_ext_MW": p_ext,
+        "P_ohm_MW": p_ohm,
+        "P_tot_MW": p_tot,
+        "P_SOL_MW": p_tot * f_sol,
+        "power_fraction_to_SOL": f_sol,
+        "A_parallel_m2": A_par,
+        "n_u_m3": n_sep,
+    })
+    if T_sep_observed_eV is not None:
+        obs = _positive_finite(T_sep_observed_eV, "T_sep_observed_eV")
+        out["T_sep_observed_eV"] = obs
+        out["T_u_over_observed"] = out["T_u_eV"] / obs
+    return out
+
+
+def case_from_report(report_path, geometry, **overrides):
+    """Convenience wrapper: budget from the report + measured geometry."""
+    budget = read_power_budget(report_path)
+    geom = load_case_geometry(geometry)
+    kwargs = {
+        "power_fraction": geom.get("power_fraction", 1.0),
+        "ion_mass_amu": geom.get("ion_mass_amu", 1.0),
+        "kappa0e": geom.get("kappa0e", KAPPA0E),
+        "gamma": geom.get("gamma_sheath", GAMMA_SHEATH),
+        "T_sep_observed_eV": geom.get("T_sep_observed_eV"),
+    }
+    kwargs.update(overrides)
+    return diagnose_case(
+        budget["P_ext_MW"], budget["P_ohm_MW"],
+        geom["n_sep_m3"], geom["L_parallel_m"], geom["A_parallel_m2"], **kwargs)
+
+
+# --------------------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------------------
 def _fmt_row(r):
@@ -309,9 +497,72 @@ def main(argv=None):
     ap.add_argument("--floor-ev", type=float, default=3.0)
     ap.add_argument("--out", default="", help="output profile (default: stdout only)")
     ap.add_argument("--report", default="", help="only diagnose this profile")
+    ap.add_argument("--case-report", default="",
+                    help="read P_ext_MW + P_ohm_MW from a transport_inverse.json "
+                         "and run the read-only case diagnostic")
+    ap.add_argument("--n-sep", type=float, default=None,
+                    help="measured upstream/separatrix density n_sep [m^-3]")
+    ap.add_argument("--n-sep-from", default="",
+                    help="postproc exprs file: take ne (and Te if --tsep-observed "
+                         "is absent) at Psi_N closest to 1.0")
+    ap.add_argument("--L-par", type=float, default=None,
+                    help="measured upstream-to-target connection length [m]")
+    ap.add_argument("--A-par", type=float, default=None,
+                    help="measured total parallel power-exhaust area [m^2]")
+    ap.add_argument("--power-fraction", type=float, default=1.0,
+                    help="fraction of P_ext+P_ohm entering the SOL (default 1.0)")
+    ap.add_argument("--tsep-observed", type=float, default=None,
+                    help="measured electron temperature at Psi_N=1 [eV] for comparison")
+    ap.add_argument("--json-out", default="",
+                    help="write the case diagnostic JSON (case mode only)")
     args = ap.parse_args(argv)
 
     mass = {"h": 1.0, "d": 2.0, "t": 3.0}[args.gas]
+
+    if args.case_report:
+        if args.n_sep is None and not args.n_sep_from:
+            ap.error("--case-report needs --n-sep or --n-sep-from")
+        if args.L_par is None or args.A_par is None:
+            ap.error("--case-report needs measured --L-par and --A-par")
+        n_sep = args.n_sep
+        t_obs = args.tsep_observed
+        if args.n_sep_from:
+            from .profile_deviation import read_exprs_table
+            table = read_exprs_table(args.n_sep_from)
+            psi = table["psi_N"]
+            if not (psi[0] <= 1.0 <= psi[-1]):
+                ap.error("--n-sep-from frame does not cover Psi_N=1.0")
+            ne_from = float(np.interp(1.0, psi, table["series"]["ne"]))
+            if n_sep is not None and abs(n_sep - ne_from) > 1e-6 * abs(ne_from):
+                ap.error("--n-sep disagrees with the value at Psi_N=1 in --n-sep-from")
+            n_sep = ne_from
+            if t_obs is None and "Te" in table["series"]:
+                t_obs = float(np.interp(1.0, psi, table["series"]["Te"]))
+        budget = read_power_budget(args.case_report)
+        out = diagnose_case(
+            budget["P_ext_MW"], budget["P_ohm_MW"], n_sep, args.L_par, args.A_par,
+            power_fraction=args.power_fraction, ion_mass_amu=mass,
+            kappa0e=args.kappa0, gamma=args.gamma, T_sep_observed_eV=t_obs)
+        out.update({"power_budget_source": budget["source"],
+                    "n_sep_source": args.n_sep_from or "explicit --n-sep"})
+        print("two-point case diagnostic (read-only)")
+        print("  power budget: P_ext=%.3f + P_ohm=%.3f = %.3f MW; "
+              "f_SOL=%.3f" % (out["P_ext_MW"], out["P_ohm_MW"],
+                              out["P_tot_MW"], out["power_fraction_to_SOL"]))
+        print("  geometry: n_sep=%.4e m^-3  L_par=%.4g m  A_par=%.4g m^2"
+              % (out["n_u_m3"], out["L_parallel_m"], out["A_parallel_m2"]))
+        print("  q_par=%.3f MW/m^2  T_u=%.1f eV  T_t=%.1f eV  "
+              "(conduction-only %.1f eV)  %s"
+              % (out["q_parallel_mw"], out["T_u_eV"], out["T_t_eV"],
+                 out["T_u_conduction_only_eV"], out["regime"]))
+        if "T_sep_observed_eV" in out:
+            print("  observed T_sep=%.1f eV  model T_u/observed=%.3f"
+                  % (out["T_sep_observed_eV"], out["T_u_over_observed"]))
+        if args.json_out:
+            with open(args.json_out, "w", encoding="utf-8", newline="\n") as fh:
+                json.dump(out, fh, indent=2, sort_keys=True)
+            print("wrote %s" % args.json_out)
+        return 0
 
     if args.profile and not args.report and not args.out:
         rows = []
